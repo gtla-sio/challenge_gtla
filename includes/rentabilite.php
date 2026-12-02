@@ -2,10 +2,9 @@
 // includes/rentabilite.php
 //
 // 🆕 Page dédiée à LA RENTABILITÉ (séparée du workflow d'affrètement, qui
-// a sa propre page — includes/affretement.php). Ici : combien ça
-// rapporte réellement (tous les OT en cours d'exécution, coût calculé
-// via l'énergie du véhicule utilisé), et un simulateur pour estimer
-// avant de décider.
+// a sa propre page — includes/affretement.php). Ici : combien rapporte
+// chaque OT (exécuté par l'équipe ou sous-traité à une autre équipe), et
+// un simulateur pour estimer avant de décider.
 if (!isset($_SESSION['team_id'])) { exit; }
 
 $id_equipe = (int) $_SESSION['team_id'];
@@ -21,35 +20,70 @@ $stmtVehicules = $pdo->query(
 $vehicules = $stmtVehicules->fetchAll();
 
 // -----------------------------------------------------------------------
-// TABLEAU RÉEL : tous les OT que l'équipe exécute (ses propres OT clients
-// non sous-traités + les OT affrétés acceptés), avec coût de revient
-// calculé via l'énergie du/des véhicule(s) réellement utilisé(s).
+// TABLEAU RÉEL :
+//   1. Ses propres OT clients non sous-traités (avec activités saisies)
+//   2. Les OT qu'elle exécute pour une autre équipe (affrètement accepté,
+//      avec activités saisies)
+//   3. Les OT qu'elle a confiés à une autre équipe (affrètement accepté)
 // -----------------------------------------------------------------------
 $stmt = $pdo->prepare(
     "SELECT ot.id_ot, ot.numero_ot, ot.expediteur, ot.destinataire, ot.ca AS ca_client,
-            NULL AS prix_affretement, 'propre' AS origine
+            NULL AS prix_affretement, NULL AS nom_equipe_affrete, 'propre' AS origine
      FROM zl_ordres_transport ot
      WHERE ot.id_equipe = :id_equipe_1
        AND NOT EXISTS (SELECT 1 FROM zl_affretements a WHERE a.id_ot = ot.id_ot AND a.statut = 'acceptee')
        AND EXISTS (SELECT 1 FROM zl_lignes_activite l WHERE l.id_ot = ot.id_ot)
      UNION ALL
      SELECT ot.id_ot, ot.numero_ot, ot.expediteur, ot.destinataire, NULL AS ca_client,
-            a.prix_affretement, 'affrete' AS origine
+            a.prix_affretement, NULL AS nom_equipe_affrete, 'affrete' AS origine
      FROM zl_affretements a
      JOIN zl_ordres_transport ot ON a.id_ot = ot.id_ot
-     WHERE a.id_equipe_affrete = :id_equipe_2 AND a.statut = 'acceptee'
+     WHERE a.id_equipe_affrete = :id_equipe_2
+       AND a.statut = 'acceptee'
+       AND EXISTS (SELECT 1 FROM zl_lignes_activite l WHERE l.id_ot = ot.id_ot)
+     UNION ALL
+     SELECT ot.id_ot, ot.numero_ot, ot.expediteur, ot.destinataire, ot.ca AS ca_client,
+            a.prix_affretement, e.nom_equipe AS nom_equipe_affrete, 'sous_traite' AS origine
+     FROM zl_affretements a
+     JOIN zl_ordres_transport ot ON a.id_ot = ot.id_ot
+     JOIN equipes e ON a.id_equipe_affrete = e.id_equipe
+     WHERE a.id_equipe_affreteur = :id_equipe_3
+       AND a.statut = 'acceptee'
      ORDER BY numero_ot"
 );
 $stmt->execute([
     ':id_equipe_1' => $id_equipe,
-    ':id_equipe_2' => $id_equipe
+    ':id_equipe_2' => $id_equipe,
+    ':id_equipe_3' => $id_equipe,
 ]);
 $mes_exploitations = $stmt->fetchAll();
 
+// Véhicule(s) utilisé(s) sur un OT exécuté par l'équipe (généralement un seul)
+$stmtVeh = $pdo->prepare(
+    "SELECT DISTINCT v.libelle FROM zl_lignes_activite l
+     JOIN zl_feuilles_otea f ON l.id_feuille = f.id_feuille
+     JOIN zl_vehicules v ON f.id_vehicule = v.id_vehicule
+     WHERE l.id_ot = :id_ot AND f.id_equipe = :id_equipe"
+);
+
 foreach ($mes_exploitations as &$ligne) {
-    $ca = $ligne['origine'] === 'propre' ? (float) $ligne['ca_client'] : (float) $ligne['prix_affretement'];
-    $km = kmParcourusPourOt($pdo, (int) $ligne['id_ot']);
-    $cout = coutRevientPourOt($pdo, (int) $ligne['id_ot']);
+    if ($ligne['origine'] === 'sous_traite') {
+        $ca = (float) $ligne['ca_client'];
+        $km = null;
+        $cout = (float) $ligne['prix_affretement'];
+        $ligne['vehicules'] = $ligne['nom_equipe_affrete'];
+    } else {
+        $ca = $ligne['origine'] === 'propre' ? (float) $ligne['ca_client'] : (float) $ligne['prix_affretement'];
+        $km = kmParcourusPourOt($pdo, (int) $ligne['id_ot']);
+        $cout = coutRevientPourOt($pdo, (int) $ligne['id_ot']);
+
+        $stmtVeh->execute([
+            ':id_ot'     => $ligne['id_ot'],
+            ':id_equipe' => $id_equipe,
+        ]);
+        $ligne['vehicules'] = implode(', ', $stmtVeh->fetchAll(PDO::FETCH_COLUMN));
+    }
+
     $marge = round($ca - $cout, 2);
 
     $ligne['ca'] = $ca;
@@ -57,26 +91,19 @@ foreach ($mes_exploitations as &$ligne) {
     $ligne['cout'] = round($cout, 2);
     $ligne['marge'] = $marge;
     $ligne['taux'] = $ca > 0 ? round(($marge / $ca) * 100, 2) : 0;
-
-    // Véhicule(s) utilisé(s) sur cet OT (généralement un seul)
-    $stmtVeh = $pdo->prepare(
-        "SELECT DISTINCT v.libelle FROM zl_lignes_activite l
-         JOIN zl_feuilles_otea f ON l.id_feuille = f.id_feuille
-         JOIN zl_vehicules v ON f.id_vehicule = v.id_vehicule
-         WHERE l.id_ot = :id_ot AND f.id_equipe = :id_equipe"
-    );
-    $stmtVeh->execute([
-        ':id_ot'     => $ligne['id_ot'],
-        ':id_equipe' => $id_equipe
-    ]);
-    $ligne['vehicules'] = implode(', ', $stmtVeh->fetchAll(PDO::FETCH_COLUMN));
 }
 unset($ligne);
+
+$badges_origine = [
+    'propre'      => ['bg-success', 'Client propre'],
+    'affrete'     => ['bg-primary', 'Affrété reçu'],
+    'sous_traite' => ['bg-info text-dark', 'Sous-traité'],
+];
 ?>
 <h2 class="fw-bold text-dark mb-4">Rentabilité</h2>
 
 <div class="card shadow-sm mb-4">
-    <div class="card-header bg-dark text-white fw-bold"><i class="bi bi-graph-up-arrow me-2"></i>Rentabilité réelle (OT en cours d'exécution)</div>
+    <div class="card-header bg-dark text-white fw-bold"><i class="bi bi-graph-up-arrow me-2"></i>Rentabilité de mes OT</div>
     <div class="table-responsive">
         <table class="table table-sm align-middle text-center mb-0">
             <thead class="table-light">
@@ -84,15 +111,16 @@ unset($ligne);
             </thead>
             <tbody>
                 <?php if (empty($mes_exploitations)): ?>
-                    <tr><td colspan="8" class="text-muted py-3">Aucun OT en cours d'exécution pour le moment. Rendez-vous sur la page "Affrètement" pour en prendre un en charge.</td></tr>
+                    <tr><td colspan="8" class="text-muted py-3">Aucun OT en cours d'exécution ou sous-traité pour le moment. Saisissez des activités dans le Planning ou gérez vos affrètements sur la page "Affrètement".</td></tr>
                 <?php endif; ?>
                 <?php foreach ($mes_exploitations as $l): ?>
+                <?php [$badge_classe, $badge_libelle] = $badges_origine[$l['origine']] ?? ['bg-secondary', $l['origine']]; ?>
                 <tr>
                     <td class="fw-bold">OT-<?= htmlspecialchars($l['numero_ot']) ?></td>
-                    <td><span class="badge <?= $l['origine'] === 'propre' ? 'bg-success' : 'bg-primary' ?>"><?= $l['origine'] === 'propre' ? 'Client propre' : 'Affrété reçu' ?></span></td>
+                    <td><span class="badge <?= $badge_classe ?>"><?= htmlspecialchars($badge_libelle) ?></span></td>
                     <td><?= $l['vehicules'] ? htmlspecialchars($l['vehicules']) : '<span class="text-muted">—</span>' ?></td>
                     <td><?= number_format($l['ca'], 2, ',', ' ') ?> €</td>
-                    <td><?= number_format($l['km'], 0, ',', ' ') ?> km</td>
+                    <td><?= $l['km'] !== null ? number_format($l['km'], 0, ',', ' ') . ' km' : '<span class="text-muted">—</span>' ?></td>
                     <td><?= number_format($l['cout'], 2, ',', ' ') ?> €</td>
                     <td class="fw-bold <?= $l['marge'] >= 0 ? 'text-success' : 'text-danger' ?>"><?= number_format($l['marge'], 2, ',', ' ') ?> €</td>
                     <td><?= $l['taux'] ?>%</td>
@@ -101,7 +129,7 @@ unset($ligne);
             </tbody>
         </table>
     </div>
-    <div class="card-footer bg-white small text-muted">Le coût de revient utilise le coût au km de l'énergie du véhicule utilisé. Le détail des propositions d'affrètement est sur la page "Affrètement".</div>
+    <div class="card-footer bg-white small text-muted">Pour les OT exécutés par l'équipe, le coût de revient utilise le coût au km de l'énergie du véhicule utilisé ; pour les OT sous-traités, il correspond au prix payé à l'équipe exécutante. Le détail des propositions d'affrètement est sur la page "Affrètement".</div>
 </div>
 
 <!-- ========================================================================
