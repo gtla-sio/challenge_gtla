@@ -597,14 +597,22 @@ function calculerCoefficientTraitement(PDO $pdo, int $id_equipe): array {
 function compterInfractionsConduiteRepos(PDO $pdo, int $id_equipe): int {
     $stmt = $pdo->prepare(
         "SELECT
-            SUM(l.conduite_continue_cumul > 4.5) +
-            SUM(l.total_conduite_cumul > 10) +
-            SUM(l.total_service_cumul > 12) AS nb
+            COALESCE(SUM(l.conduite_continue_cumul > 4.5), 0) +
+            COALESCE(SUM(l.total_conduite_cumul > 10), 0) +
+            COALESCE(SUM(l.total_service_cumul > 12), 0) +
+            COALESCE(SUM(
+                l.type_activite = :type_repos
+                AND l.duree_repos_h IS NOT NULL
+                AND l.duree_repos_h < (SELECT repos_journalier_min_h FROM zl_config_parametres WHERE id_config = 1)
+            ), 0) AS nb
          FROM zl_lignes_activite l
          JOIN zl_feuilles_otea f ON l.id_feuille = f.id_feuille
          WHERE f.id_equipe = :id_equipe"
     );
-    $stmt->execute([':id_equipe' => $id_equipe]);
+    $stmt->execute([
+        ':type_repos' => ACTIVITE_REPOS_JOURNALIER,
+        ':id_equipe'  => $id_equipe,
+    ]);
     return (int) ($stmt->fetchColumn() ?: 0);
 }
 

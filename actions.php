@@ -283,20 +283,17 @@ function executerAvecControleRepos(PDO $pdo, int $id_feuille, string $date, call
         $ecriture();
         $violations = recalculerFeuille($pdo, $id_feuille, $dates_controlees);
 
-        // Le dépassement de fin de journée est signalé en premier : c'est la
-        // cause directe de la saisie refusée.
+        // Le dépassement de fin de journée (après minuit) reste bloquant
         foreach ($violations as $v) {
             if ($controler_fin_journee && $v['nature'] === 'fin_journee' && $v['date'] === $date) {
                 $pdo->rollBack();
                 return messageDepassementJournee($v);
             }
         }
-        foreach ($violations as $v) {
-            if ($v['nature'] === 'repos') {
-                $pdo->rollBack();
-                return messageViolationRepos($v);
-            }
-        }
+
+        // Règle 4 : une reprise de service J2 qui ne respecte pas la continuité
+        // (fin J1 + repos journalier minimum) n'est plus bloquante : on valide
+        // l'écriture, et l'infraction sera pénalisée dans l'évaluation.
         $pdo->commit();
         return null;
     } catch (Throwable $e) {
