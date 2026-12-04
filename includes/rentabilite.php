@@ -49,6 +49,12 @@ $stmt = $pdo->prepare(
      JOIN equipes e ON a.id_equipe_affrete = e.id_equipe
      WHERE a.id_equipe_affreteur = :id_equipe_3
        AND a.statut = 'acceptee'
+       AND EXISTS (
+           SELECT 1
+           FROM zl_lignes_activite ld
+           WHERE ld.id_ot = ot.id_ot
+             AND ld.type_activite = 'Déchargement'
+       )
      ORDER BY numero_ot"
 );
 $stmt->execute([
