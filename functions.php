@@ -235,6 +235,39 @@ function kmParcourusPourOt(PDO $pdo, int $id_ot): float {
 }
 
 /**
+ * vérifie si la somme des kilomètres de l'OT sont bien respect les Km prévus à +/- 10%
+ */
+function verifierKilometresOt(PDO $pdo, int $id_ot): bool
+{
+    $stmt = $pdo->prepare(
+        'SELECT km_reference
+         FROM zl_ordres_transport
+         WHERE id_ot = ?'
+    );
+
+    $stmt->execute([$id_ot]);
+
+    $km_reference = $stmt->fetchColumn();
+
+    if (
+        $km_reference === false ||
+        $km_reference === null ||
+        !is_numeric($km_reference) ||
+        (float)$km_reference <= 0
+        )
+    {
+        return false;
+    }
+
+    $km_reel = kmParcourusPourOt($pdo, $id_ot);
+
+    $km_min = (float)$km_reference * 0.90;
+    $km_max = (float)$km_reference * 1.10;
+
+    return $km_reel >= $km_min && $km_reel <= $km_max;
+}
+
+/**
  * 🆕 Coût de revient réel d'un OT : pour chaque ligne de type "Conduite"
  * de cet OT, on applique le coût au km de l'ÉNERGIE du véhicule utilisé
  * sur cette ligne (via sa feuille de route), réglable dans Admin >
