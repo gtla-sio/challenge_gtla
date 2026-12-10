@@ -310,18 +310,132 @@ function tauxVersPoints(?float $taux): int {
 }
 
 /**
- * 🆕 Prédicat SQL "l'OT est livré" : au moins une ligne d'activité
- * "Déchargement" existe sur cet OT. C'est la définition d'un OT TRAITÉ,
- * utilisée à la fois par le coefficient du classement et par les scores
- * d'affrètement / d'exploitation (seuls les OT livrés comptent dans les
- * marges).
- * Après acceptation d'un affrètement, seule l'équipe affrétée peut saisir
- * des lignes sur l'OT : un Déchargement existant signifie donc "livré
- * par elle" (voir otAppartientEquipe()).
+ * Retourne la liste des id_ot validés selon la Règle 1 :
+ * un OT n'est validé que s'il possède un Chargement, une Conduite
+ * et un Déchargement (y compris pour les lots groupés sur une même
+ * feuille véhicule où la conduite commune profite aux OT à bord).
+ */
+function getOtsValidesRegle1(PDO $pdo, ?int $id_equipe = null): array {
+    $sql = "SELECT f.id_feuille, f.id_vehicule, l.id_ot, l.type_activite
+            FROM zl_lignes_activite l
+            JOIN zl_feuilles_otea f ON l.id_feuille = f.id_feuille";
+    $params = [];
+
+    if ($id_equipe !== null) {
+        $sql .= " WHERE f.id_equipe = :id_equipe";
+        $params[':id_equipe'] = $id_equipe;
+    }
+
+    $sql .= " ORDER BY f.id_feuille ASC, l.date_activite ASC, l.ordre_chronologique ASC, l.id_ligne ASC";
+
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
+    $lignes = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+    $suivi_ot = [];
+    $feuille_courante = null;
+    $ots_a_bord = []; // OT actuellement chargés sur la feuille véhicule (gestion des lots groupés)
+
+    foreach ($lignes as $l) {
+        $id_f  = (int) $l['id_feuille'];
+        $id_ot = !empty($l['id_ot']) ? (int) $l['id_ot'] : null;
+        $type  = $l['type_activite'];
+
+        if ($feuille_courante !== $id_f) {
+            $feuille_courante = $id_f;
+            $ots_a_bord = [];
+        }
+
+        if ($id_ot !== null && !isset($suivi_ot[$id_ot])) {
+            $suivi_ot[$id_ot] = [
+                'chargement'   => false,
+                'conduite'     => false,
+                'dechargement' => false,
+            ];
+        }
+
+        if ($type === ACTIVITE_CHARGEMENT && $id_ot !== null) {
+            $suivi_ot[$id_ot]['chargement'] = true;
+            $ots_a_bord[$id_ot] = true;
+        } elseif ($type === ACTIVITE_CONDUITE) {
+            if ($id_ot !== null) {
+                $suivi_ot[$id_ot]['conduite'] = true;
+            }
+            // La conduite valide aussi tous les OT groupés actuellement à bord
+            foreach (array_keys($ots_a_bord) as $ot_en_cours) {
+                $suivi_ot[$ot_en_cours]['conduite'] = true;
+            }
+        } elseif ($type === ACTIVITE_DECHARGEMENT && $id_ot !== null) {
+            $suivi_ot[$id_ot]['dechargement'] = true;
+            unset($ots_a_bord[$id_ot]);
+        }
+    }
+
+    $ots_valides = [];
+    foreach ($suivi_ot as $id_ot => $etapes) {
+        if ($etapes['chargement'] && $etapes['conduite'] && $etapes['dechargement']) {
+            $ots_valides[] = (int) $id_ot;
+        }
+    }
+
+    return $ots_valides;
+}
+
+/**
+ * Vérifie si un OT précis est validé selon la Règle 1.
+ */
+function otEstValideRegle1(PDO $pdo, int $id_ot): bool {
+    return in_array($id_ot, getOtsValidesRegle1($pdo), true);
+}
+
+/**
+ * Prédicat SQL "l'OT est validé / livré" (Règle 1) :
+ * - au moins un Chargement sur cet OT,
+ * - au moins un Déchargement sur cet OT,
+ * - et au moins une Conduite soit directement sur cet OT, soit sur la même
+ *   feuille véhicule entre son Chargement et son Déchargement (cas des lots groupés).
  */
 function sqlOtLivre(string $alias_ot): string {
-    return "EXISTS (SELECT 1 FROM zl_lignes_activite ld
-                    WHERE ld.id_ot = $alias_ot.id_ot AND ld.type_activite = '" . ACTIVITE_DECHARGEMENT . "')";
+    $ch   = ACTIVITE_CHARGEMENT;
+    $cond = ACTIVITE_CONDUITE;
+    $dech = ACTIVITE_DECHARGEMENT;
+
+    return "(
+        EXISTS (
+            SELECT 1 FROM zl_lignes_activite lc
+            WHERE lc.id_ot = $alias_ot.id_ot
+              AND lc.type_activite = '$ch'
+        )
+        AND EXISTS (
+            SELECT 1 FROM zl_lignes_activite ld
+            WHERE ld.id_ot = $alias_ot.id_ot
+              AND ld.type_activite = '$dech'
+        )
+        AND (
+            EXISTS (
+                SELECT 1 FROM zl_lignes_activite lcond
+                WHERE lcond.id_ot = $alias_ot.id_ot
+                  AND lcond.type_activite = '$cond'
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM zl_lignes_activite l_cond
+                JOIN zl_lignes_activite l_ch
+                  ON l_ch.id_feuille = l_cond.id_feuille
+                 AND l_ch.id_ot = $alias_ot.id_ot
+                 AND l_ch.type_activite = '$ch'
+                JOIN zl_lignes_activite l_de
+                  ON l_de.id_feuille = l_cond.id_feuille
+                 AND l_de.id_ot = $alias_ot.id_ot
+                 AND l_de.type_activite = '$dech'
+                WHERE l_cond.type_activite = '$cond'
+                  AND (l_cond.date_activite > l_ch.date_activite
+                       OR (l_cond.date_activite = l_ch.date_activite AND l_cond.ordre_chronologique > l_ch.ordre_chronologique))
+                  AND (l_cond.date_activite < l_de.date_activite
+                       OR (l_cond.date_activite = l_de.date_activite AND l_cond.ordre_chronologique < l_de.ordre_chronologique))
+            )
+        )
+    )";
 }
 
 /**
@@ -455,14 +569,22 @@ function calculerCoefficientTraitement(PDO $pdo, int $id_equipe): array {
 function compterInfractionsConduiteRepos(PDO $pdo, int $id_equipe): int {
     $stmt = $pdo->prepare(
         "SELECT
-            SUM(l.conduite_continue_cumul > 4.5) +
-            SUM(l.total_conduite_cumul > 10) +
-            SUM(l.total_service_cumul > 12) AS nb
+            COALESCE(SUM(l.conduite_continue_cumul > 4.5), 0) +
+            COALESCE(SUM(l.total_conduite_cumul > 10), 0) +
+            COALESCE(SUM(l.total_service_cumul > 12), 0) +
+            COALESCE(SUM(
+                l.type_activite = :type_repos
+                AND l.duree_repos_h IS NOT NULL
+                AND l.duree_repos_h < (SELECT repos_journalier_min_h FROM zl_config_parametres WHERE id_config = 1)
+            ), 0) AS nb
          FROM zl_lignes_activite l
          JOIN zl_feuilles_otea f ON l.id_feuille = f.id_feuille
          WHERE f.id_equipe = ?"
     );
-    $stmt->execute([$id_equipe]);
+    $stmt->execute([
+        ':type_repos' => ACTIVITE_REPOS_JOURNALIER,
+        ':id_equipe'  => $id_equipe,
+    ]);
     return (int) ($stmt->fetchColumn() ?: 0);
 }
 
