@@ -566,6 +566,7 @@ function calculerCoefficientTraitement(PDO $pdo, int $id_equipe): array {
  * comme une infraction distincte (ce sont 3 règles différentes, une
  * ligne peut donc cumuler plusieurs infractions).
  */
+
 function compterInfractionsConduiteRepos(PDO $pdo, int $id_equipe): int {
     $stmt = $pdo->prepare(
         "SELECT
@@ -575,18 +576,25 @@ function compterInfractionsConduiteRepos(PDO $pdo, int $id_equipe): int {
             COALESCE(SUM(
                 l.type_activite = :type_repos
                 AND l.duree_repos_h IS NOT NULL
-                AND l.duree_repos_h < (SELECT repos_journalier_min_h FROM zl_config_parametres WHERE id_config = 1)
+                AND l.duree_repos_h < (
+                    SELECT repos_journalier_min_h
+                    FROM zl_config_parametres
+                    WHERE id_config = 1
+                )
             ), 0) AS nb
          FROM zl_lignes_activite l
          JOIN zl_feuilles_otea f ON l.id_feuille = f.id_feuille
-         WHERE f.id_equipe = ?"
+         WHERE f.id_equipe = :id_equipe"
     );
+
     $stmt->execute([
         ':type_repos' => ACTIVITE_REPOS_JOURNALIER,
-        ':id_equipe'  => $id_equipe,
+        ':id_equipe' => $id_equipe,
     ]);
+
     return (int) ($stmt->fetchColumn() ?: 0);
 }
+
 
 /**
  * 🆕 Expression SQL qui DÉDUIT le département d'un code postal (colonne
