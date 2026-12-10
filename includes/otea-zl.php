@@ -257,6 +257,42 @@ if (isset($_GET['action']) && $_GET['action'] === 'modifier' && isset($_GET['id_
 // 🔒 Jeton CSRF à injecter dans tous les formulaires de cette page
 // (généré dans index.php, on le récupère simplement ici)
 $csrf_token = $_SESSION['csrf_token'] ?? '';
+
+// 🆕 Règle 3 : état d'avancement de la journée pour guider la saisie
+$lignes_non_repos = array_values(array_filter($lignes, fn($l) => $l['type_activite'] !== ACTIVITE_REPOS_JOURNALIER));
+$a_prise_de_service = false;
+$a_fin_de_service = false;
+foreach ($lignes_non_repos as $lnr) {
+    if ($lnr['type_activite'] === ACTIVITE_PRISE_DE_SERVICE) {
+        $a_prise_de_service = true;
+    } elseif ($lnr['type_activite'] === ACTIVITE_FIN_DE_SERVICE) {
+        $a_fin_de_service = true;
+    }
+}
+$derniere_non_repos = !empty($lignes_non_repos) ? end($lignes_non_repos) : null;
+$journee_cloturee_ajout = (!$ligne_a_modifier && $a_fin_de_service);
+
+if ($ligne_a_modifier) {
+    $selected_type = $ligne_a_modifier['type_activite'];
+    if ($ligne_a_modifier['type_activite'] === ACTIVITE_PRISE_DE_SERVICE) {
+        $types_autorises = [ACTIVITE_PRISE_DE_SERVICE];
+    } else {
+        $types_autorises = [ACTIVITE_CONDUITE, ACTIVITE_CHARGEMENT, ACTIVITE_DECHARGEMENT, ACTIVITE_PAUSE];
+        $est_derniere_ligne = $derniere_non_repos && (int) $derniere_non_repos['id_ligne'] === (int) $ligne_a_modifier['id_ligne'];
+        if ($ligne_a_modifier['type_activite'] === ACTIVITE_FIN_DE_SERVICE || (!$a_fin_de_service && $est_derniere_ligne)) {
+            $types_autorises[] = ACTIVITE_FIN_DE_SERVICE;
+        }
+    }
+} elseif (!$a_prise_de_service) {
+    $selected_type = ACTIVITE_PRISE_DE_SERVICE;
+    $types_autorises = [ACTIVITE_PRISE_DE_SERVICE];
+} elseif ($a_fin_de_service) {
+    $selected_type = ACTIVITE_CHARGEMENT;
+    $types_autorises = [];
+} else {
+    $selected_type = ACTIVITE_CHARGEMENT;
+    $types_autorises = [ACTIVITE_CHARGEMENT, ACTIVITE_CONDUITE, ACTIVITE_DECHARGEMENT, ACTIVITE_PAUSE, ACTIVITE_FIN_DE_SERVICE];
+}
 ?>
 
 <div class="row g-4">
@@ -276,7 +312,14 @@ $csrf_token = $_SESSION['csrf_token'] ?? '';
                         <div class="alert alert-danger small py-2 fw-bold"><i class="bi bi-exclamation-octagon-fill me-1"></i> <?= htmlspecialchars($form_error) ?></div>
                     <?php endif; ?>
 
+                    <?php if ($journee_cloturee_ajout): ?>
+                        <div class="alert alert-info small py-2"><i class="bi bi-check-circle-fill me-1"></i> Journée clôturée par une « Fin de service ». Modifiez ou supprimez une ligne dans le tableau pour ajuster cette journée.</div>
+                    <?php elseif (!$ligne_a_modifier && !$a_prise_de_service): ?>
+                        <div class="alert alert-secondary small py-2"><i class="bi bi-info-circle me-1"></i> Commencez cette journée par une « Prise de service ».</div>
+                    <?php endif; ?>
+
                     <form action="actions.php" method="POST">
+                        <fieldset <?= $journee_cloturee_ajout ? 'disabled' : '' ?>>
                         <!-- 🔒 Jeton CSRF obligatoire pour toute écriture -->
                         <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrf_token) ?>">
 
@@ -324,12 +367,12 @@ $csrf_token = $_SESSION['csrf_token'] ?? '';
                                 // (functions.php) plutôt qu'un tableau recopié localement, pour
                                 // rester garanti cohérent avec la validation faite côté serveur
                                 // dans actions.php.
-                                $selected_type = $ligne_a_modifier ? $ligne_a_modifier['type_activite'] : ACTIVITE_PRISE_DE_SERVICE;
                                 foreach (TYPES_ACTIVITE_VALIDES as $t) {
                                     // 🆕 Le repos journalier n'est plus saisi : calculé automatiquement
                                     if ($t === ACTIVITE_REPOS_JOURNALIER) continue;
                                     $sel = ($t === $selected_type) ? 'selected' : '';
-                                    echo '<option value="' . htmlspecialchars($t) . '" ' . $sel . '>' . htmlspecialchars($t) . '</option>';
+                                    $dis = in_array($t, $types_autorises, true) ? '' : ' disabled';
+                                    echo '<option value="' . htmlspecialchars($t) . '" ' . $sel . $dis . '>' . htmlspecialchars($t) . '</option>';
                                 }
                                 ?>
                             </select>
@@ -351,6 +394,7 @@ $csrf_token = $_SESSION['csrf_token'] ?? '';
                         <?php else: ?>
                             <button type="submit" name="ajouter_activite" class="btn btn-success w-100 fw-bold">Enregistrer la ligne</button>
                         <?php endif; ?>
+                        </fieldset>
                     </form>
                 </div>
             </div>

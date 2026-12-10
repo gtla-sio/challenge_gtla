@@ -844,3 +844,142 @@ function messageDepassementJournee(array $v): string {
          . " et se terminerait à " . convertisseurDecimalToTime(fmod($v['fin'], 24)) . " le lendemain. "
          . "Une activité doit être terminée avant la fin de la journée (23h59).";
 }
+
+// -----------------------------------------------------------------------
+// 8. CONTRÔLES CHRONOLOGIQUES BLOQUANTS (RÈGLE 3)
+// -----------------------------------------------------------------------
+
+/**
+ * Règle 3 (ordre de journée) : pour une feuille et une date données,
+ * vérifie la structure obligatoire (hors repos journalier automatique) :
+ *   1. Si la journée contient des lignes, elle commence par une unique
+ *      « Prise de service » ;
+ *   2. Aucune autre ligne de la journée ne peut être « Prise de service » ;
+ *   3. S'il existe une « Fin de service », elle est unique et placée en
+ *      dernière position avant le « Repos journalier » automatique.
+ *
+ * Retourne null si l'ordre est valide, sinon un message d'erreur explicite.
+ */
+function validerOrdreJournee(PDO $pdo, int $id_feuille, string $date_activite): ?string {
+    $stmt = $pdo->prepare(
+        "SELECT id_ligne, type_activite
+         FROM zl_lignes_activite
+         WHERE id_feuille = :id_feuille
+           AND date_activite = :date_activite
+           AND type_activite <> :type_repos
+         ORDER BY ordre_chronologique ASC, id_ligne ASC"
+    );
+    $stmt->execute([
+        ':id_feuille'    => $id_feuille,
+        ':date_activite' => $date_activite,
+        ':type_repos'    => ACTIVITE_REPOS_JOURNALIER,
+    ]);
+    $lignes = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+    if (empty($lignes)) {
+        return null;
+    }
+
+    $date_fr = date('d/m/Y', strtotime($date_activite));
+
+    if ($lignes[0]['type_activite'] !== ACTIVITE_PRISE_DE_SERVICE) {
+        return "Ordre de journée invalide pour le $date_fr : la journée doit obligatoirement commencer par une « Prise de service ».";
+    }
+
+    $nb = count($lignes);
+    $fin_vue = false;
+
+    for ($i = 0; $i < $nb; $i++) {
+        $type = $lignes[$i]['type_activite'];
+
+        if ($i > 0 && $type === ACTIVITE_PRISE_DE_SERVICE) {
+            return "Ordre de journée invalide pour le $date_fr : une seule « Prise de service » est autorisée en début de journée.";
+        }
+
+        if ($type === ACTIVITE_FIN_DE_SERVICE) {
+            if ($fin_vue) {
+                return "Ordre de journée invalide pour le $date_fr : une seule « Fin de service » est autorisée par journée.";
+            }
+            if ($i < $nb - 1) {
+                return "Ordre de journée invalide pour le $date_fr : aucune activité ne peut suivre la « Fin de service » (hors repos journalier automatique).";
+            }
+            $fin_vue = true;
+        }
+    }
+
+    return null;
+}
+
+/**
+ * Règle 3 (chronologie sur un OT) : vérifie que les opérations de transport
+ * d'un OT respectent l'ordre chronologique Chargement → Conduite → Déchargement :
+ *   - un seul « Chargement » et un seul « Déchargement » par OT ;
+ *   - aucune « Conduite » avant le « Chargement » ni après le « Déchargement » ;
+ *   - aucun « Déchargement » avant le « Chargement ».
+ *
+ * Les lignes de « Prise de service », « Pause », « Fin de service » et
+ * « Repos journalier » ne contraignent pas cet enchaînement.
+ *
+ * Retourne null si la chronologie est cohérente, sinon un message d'erreur.
+ */
+function validerChronologieOt(PDO $pdo, int $id_ot): ?string {
+    $stmt = $pdo->prepare(
+        "SELECT type_activite
+         FROM zl_lignes_activite
+         WHERE id_ot = :id_ot
+         ORDER BY date_activite ASC, ordre_chronologique ASC, id_ligne ASC"
+    );
+    $stmt->execute([':id_ot' => $id_ot]);
+    $types = $stmt->fetchAll(PDO::FETCH_COLUMN);
+
+    $etat = 'non_charge'; // 'non_charge' -> 'charge' -> 'decharge'
+
+    foreach ($types as $type) {
+        if ($type === ACTIVITE_CHARGEMENT) {
+            if ($etat === 'charge') {
+                return "Incohérence chronologique sur l'OT : un « Chargement » existe déjà pour cet ordre de transport.";
+            }
+            if ($etat === 'decharge') {
+                return "Incohérence chronologique sur l'OT : impossible de saisir un « Chargement » après le « Déchargement » de cet ordre de transport.";
+            }
+            $etat = 'charge';
+        } elseif ($type === ACTIVITE_CONDUITE) {
+            if ($etat === 'non_charge') {
+                return "Incohérence chronologique sur l'OT : impossible de saisir une « Conduite » avant le « Chargement » de cet ordre de transport.";
+            }
+            if ($etat === 'decharge') {
+                return "Incohérence chronologique sur l'OT : impossible de saisir une « Conduite » après le « Déchargement » de cet ordre de transport.";
+            }
+        } elseif ($type === ACTIVITE_DECHARGEMENT) {
+            if ($etat === 'non_charge') {
+                return "Incohérence chronologique sur l'OT : impossible de saisir un « Déchargement » avant le « Chargement » de cet ordre de transport.";
+            }
+            if ($etat === 'decharge') {
+                return "Incohérence chronologique sur l'OT : un « Déchargement » existe déjà pour cet ordre de transport.";
+            }
+            $etat = 'decharge';
+        }
+    }
+
+    return null;
+}
+
+/**
+ * Règle 3 : contrôle complet de l'ordre de journée et de la chronologie
+ * de chaque OT concerné par une écriture.
+ */
+function validerRegle3(PDO $pdo, int $id_feuille, string $date_activite, array $ids_ot = []): ?string {
+    $erreur_journee = validerOrdreJournee($pdo, $id_feuille, $date_activite);
+    if ($erreur_journee !== null) {
+        return $erreur_journee;
+    }
+
+    foreach (array_unique(array_filter(array_map('intval', $ids_ot))) as $id_ot) {
+        $erreur_ot = validerChronologieOt($pdo, $id_ot);
+        if ($erreur_ot !== null) {
+            return $erreur_ot;
+        }
+    }
+
+    return null;
+}
