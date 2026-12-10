@@ -28,7 +28,6 @@
 // -----------------------------------------------------------------------
 // On centralise ici les libellés des types d'activité. Si on doit un jour
 // renommer 'Repos journalier' en 'Repos quotidien', on ne modifie
-// renommer '' en 'Repos quotidien', on ne modifie
 // qu'ici : toutes les comparaisons du code utilisent la constante, pas
 // une chaîne recopiée à la main.
 const ACTIVITE_PRISE_DE_SERVICE = 'Prise de service';
@@ -48,6 +47,8 @@ const TYPES_ACTIVITE_VALIDES = [
     ACTIVITE_REPOS_JOURNALIER,
     ACTIVITE_FIN_DE_SERVICE,
 ];
+
+define('MALUS_KILOMETRES_OT', 2);
 
 // 🆕 Fin de la journée de planning (en heures décimales) : une activité
 // qui dure (conduite, chargement, déchargement, pause) doit être terminée
@@ -145,16 +146,10 @@ function ligneAppartientEquipe(PDO $pdo, int $id_ligne, int $id_equipe): ?int {
         'SELECT l.id_feuille
          FROM zl_lignes_activite l
          JOIN zl_feuilles_otea f ON l.id_feuille = f.id_feuille
-         WHERE l.id_ligne = :id_ligne AND f.id_equipe = :id_equipe'
+         WHERE l.id_ligne = ? AND f.id_equipe = ?'
     );
-
-    $stmt->execute([
-        ':id_ligne'  => $id_ligne,
-        ':id_equipe' => $id_equipe
-    ]);
-
+    $stmt->execute([$id_ligne, $id_equipe]);
     $id_feuille = $stmt->fetchColumn();
-
     return $id_feuille !== false ? (int)$id_feuille : null;
 }
 
@@ -178,35 +173,22 @@ function otAppartientEquipe(PDO $pdo, int $id_ot, int $id_equipe): bool {
     $stmt = $pdo->prepare(
         "SELECT 1
          FROM zl_ordres_transport ot
-         WHERE ot.id_ot = :id_ot
+         WHERE ot.id_ot = ?
            AND (
-                (
-                    ot.id_equipe = :id_equipe_1
-                    AND NOT EXISTS (
-                        SELECT 1
-                        FROM zl_affretements a
-                        WHERE a.id_ot = ot.id_ot
-                          AND a.statut = 'acceptee'
-                    )
-                )
+                (ot.id_equipe = ? AND NOT EXISTS (
+                    SELECT 1 FROM zl_affretements a
+                    WHERE a.id_ot = ot.id_ot AND a.statut = 'acceptee'
+                ))
                 OR EXISTS (
-                    SELECT 1
-                    FROM zl_affretements a
-                    WHERE a.id_ot = ot.id_ot
-                      AND a.id_equipe_affrete = :id_equipe_2
-                      AND a.statut = 'acceptee'
+                    SELECT 1 FROM zl_affretements a
+                    WHERE a.id_ot = ot.id_ot AND a.id_equipe_affrete = ? AND a.statut = 'acceptee'
                 )
            )"
     );
-
-    $stmt->execute([
-        ':id_ot'       => $id_ot,
-        ':id_equipe_1' => $id_equipe,
-        ':id_equipe_2' => $id_equipe
-    ]);
-
+    $stmt->execute([$id_ot, $id_equipe, $id_equipe]);
     return (bool) $stmt->fetchColumn();
 }
+
 // -----------------------------------------------------------------------
 // 5. AFFRÈTEMENT ET RENTABILITÉ
 // -----------------------------------------------------------------------
@@ -220,17 +202,9 @@ function otAppartientEquipe(PDO $pdo, int $id_ot, int $id_equipe): bool {
  */
 function kmParcourusPourOt(PDO $pdo, int $id_ot): float {
     $stmt = $pdo->prepare(
-        'SELECT COALESCE(SUM(km_parcouru), 0)
-         FROM zl_lignes_activite
-         WHERE id_ot = :id_ot
-           AND type_activite = :type_activite'
+        'SELECT COALESCE(SUM(km_parcouru), 0) FROM zl_lignes_activite WHERE id_ot = ? AND type_activite = ?'
     );
-
-    $stmt->execute([
-        ':id_ot'         => $id_ot,
-        ':type_activite' => ACTIVITE_CONDUITE
-    ]);
-
+    $stmt->execute([$id_ot, ACTIVITE_CONDUITE]);
     return (float) $stmt->fetchColumn();
 }
 
@@ -281,15 +255,9 @@ function coutRevientPourOt(PDO $pdo, int $id_ot): float {
          JOIN zl_feuilles_otea f ON l.id_feuille = f.id_feuille
          JOIN zl_vehicules v ON f.id_vehicule = v.id_vehicule
          JOIN ref_energies re ON v.id_energie = re.id_energie
-         WHERE l.id_ot = :id_ot
-           AND l.type_activite = :type_activite"
+         WHERE l.id_ot = ? AND l.type_activite = ?"
     );
-
-    $stmt->execute([
-        ':id_ot'         => $id_ot,
-        ':type_activite' => ACTIVITE_CONDUITE
-    ]);
-
+    $stmt->execute([$id_ot, ACTIVITE_CONDUITE]);
     return (float) $stmt->fetchColumn();
 }
 
@@ -363,23 +331,16 @@ function sqlOtLivre(string $alias_ot): string {
  */
 function calculerScoreAffretement(PDO $pdo, int $id_equipe): array {
     $stmt = $pdo->prepare(
-        "SELECT
-            COALESCE(SUM(ot.ca), 0) AS total_ca,
-            COALESCE(SUM(ot.ca - a.prix_affretement), 0) AS total_marge,
-            COUNT(*) AS nb_ot
+        "SELECT COALESCE(SUM(ot.ca), 0) AS total_ca, COALESCE(SUM(ot.ca - a.prix_affretement), 0) AS total_marge, COUNT(*) AS nb_ot
          FROM zl_affretements a
          JOIN zl_ordres_transport ot ON a.id_ot = ot.id_ot
-         WHERE a.id_equipe_affreteur = :id_equipe
-           AND a.statut = 'acceptee'
+         WHERE a.id_equipe_affreteur = ? AND a.statut = 'acceptee'
            AND " . sqlOtLivre('ot')
     );
-
-    $stmt->execute([':id_equipe' => $id_equipe]);
+    $stmt->execute([$id_equipe]);
     $r = $stmt->fetch();
 
-    $taux = ($r['nb_ot'] > 0 && $r['total_ca'] > 0)
-        ? round(($r['total_marge'] / $r['total_ca']) * 100, 2)
-        : null;
+    $taux = ($r['nb_ot'] > 0 && $r['total_ca'] > 0) ? round(($r['total_marge'] / $r['total_ca']) * 100, 2) : null;
 
     return [
         'nb_ot'  => (int) $r['nb_ot'],
@@ -398,21 +359,15 @@ function calculerScoreAffretement(PDO $pdo, int $id_equipe): array {
  * Taux = marge globale / CA (ou prix reçu) global.
  */
 function calculerScoreExploitation(PDO $pdo, int $id_equipe): array {
-    // (a) Ses propres OT clients, exploités en propre
+    // (a) Ses propres OT clients, exploités en propre (pas sous-traités)
     $stmt = $pdo->prepare(
         "SELECT ot.id_ot, ot.ca
          FROM zl_ordres_transport ot
-         WHERE ot.id_equipe = :id_equipe
-           AND NOT EXISTS (
-               SELECT 1
-               FROM zl_affretements a
-               WHERE a.id_ot = ot.id_ot
-                 AND a.statut = 'acceptee'
-           )
+         WHERE ot.id_equipe = ?
+           AND NOT EXISTS (SELECT 1 FROM zl_affretements a WHERE a.id_ot = ot.id_ot AND a.statut = 'acceptee')
            AND " . sqlOtLivre('ot')
     );
-
-    $stmt->execute([':id_equipe' => $id_equipe]);
+    $stmt->execute([$id_equipe]);
     $ots_propres = $stmt->fetchAll();
 
     // (b) Les OT affrétés qu'elle exécute pour une autre équipe
@@ -420,12 +375,10 @@ function calculerScoreExploitation(PDO $pdo, int $id_equipe): array {
         "SELECT ot.id_ot, a.prix_affretement AS ca
          FROM zl_affretements a
          JOIN zl_ordres_transport ot ON a.id_ot = ot.id_ot
-         WHERE a.id_equipe_affrete = :id_equipe
-           AND a.statut = 'acceptee'
+         WHERE a.id_equipe_affrete = ? AND a.statut = 'acceptee'
            AND " . sqlOtLivre('ot')
     );
-
-    $stmt->execute([':id_equipe' => $id_equipe]);
+    $stmt->execute([$id_equipe]);
     $ots_affretes = $stmt->fetchAll();
 
     $total_ca = 0.0;
@@ -433,16 +386,15 @@ function calculerScoreExploitation(PDO $pdo, int $id_equipe): array {
     $nb_ot = 0;
 
     foreach (array_merge($ots_propres, $ots_affretes) as $ot) {
+        // 🆕 Coût de revient réel (dépend du véhicule/énergie utilisé),
+        // au lieu d'un coût au km unique pour tout le monde.
         $cout = coutRevientPourOt($pdo, (int) $ot['id_ot']);
-
         $total_ca += (float) $ot['ca'];
         $total_marge += (float) $ot['ca'] - $cout;
         $nb_ot++;
     }
 
-    $taux = ($nb_ot > 0 && $total_ca > 0)
-        ? round(($total_marge / $total_ca) * 100, 2)
-        : null;
+    $taux = ($nb_ot > 0 && $total_ca > 0) ? round(($total_marge / $total_ca) * 100, 2) : null;
 
     return [
         'nb_ot'  => $nb_ot,
@@ -467,31 +419,20 @@ function calculerScoreExploitation(PDO $pdo, int $id_equipe): array {
  */
 function calculerCoefficientTraitement(PDO $pdo, int $id_equipe): array {
     $livre = sqlOtLivre('ot');
-
     $stmt = $pdo->prepare(
-        "SELECT
-            COUNT(*) AS nb_a_traiter,
-            COALESCE(SUM(t.livre), 0) AS nb_traites
+        "SELECT COUNT(*) AS nb_a_traiter, COALESCE(SUM(t.livre), 0) AS nb_traites
          FROM (
              SELECT ot.id_ot, $livre AS livre
              FROM zl_ordres_transport ot
-             WHERE ot.id_equipe = :id_equipe_1
-
+             WHERE ot.id_equipe = ?
              UNION ALL
-
              SELECT ot.id_ot, $livre AS livre
              FROM zl_affretements a
              JOIN zl_ordres_transport ot ON a.id_ot = ot.id_ot
-             WHERE a.id_equipe_affrete = :id_equipe_2
-               AND a.statut = 'acceptee'
+             WHERE a.id_equipe_affrete = ? AND a.statut = 'acceptee'
          ) t"
     );
-
-    $stmt->execute([
-        ':id_equipe_1' => $id_equipe,
-        ':id_equipe_2' => $id_equipe
-    ]);
-
+    $stmt->execute([$id_equipe, $id_equipe]);
     $r = $stmt->fetch();
 
     $nb_a_traiter = (int) $r['nb_a_traiter'];
@@ -500,9 +441,7 @@ function calculerCoefficientTraitement(PDO $pdo, int $id_equipe): array {
     return [
         'nb_a_traiter' => $nb_a_traiter,
         'nb_traites'   => $nb_traites,
-        'coefficient'  => $nb_a_traiter > 0
-            ? $nb_traites / $nb_a_traiter
-            : 1.0,
+        'coefficient'  => $nb_a_traiter > 0 ? $nb_traites / $nb_a_traiter : 1.0,
     ];
 }
 
@@ -521,9 +460,9 @@ function compterInfractionsConduiteRepos(PDO $pdo, int $id_equipe): int {
             SUM(l.total_service_cumul > 12) AS nb
          FROM zl_lignes_activite l
          JOIN zl_feuilles_otea f ON l.id_feuille = f.id_feuille
-         WHERE f.id_equipe = :id_equipe"
+         WHERE f.id_equipe = ?"
     );
-    $stmt->execute([':id_equipe' => $id_equipe]);
+    $stmt->execute([$id_equipe]);
     return (int) ($stmt->fetchColumn() ?: 0);
 }
 
@@ -583,7 +522,7 @@ function compterRechargementsHorsZone(PDO $pdo, int $id_equipe): int {
             JOIN zl_ordres_transport ot ON l.id_ot = ot.id_ot
             LEFT JOIN ref_departements d_exp  ON d_exp.code_dept  = $dept_exp
             LEFT JOIN ref_departements d_dest ON d_dest.code_dept = $dept_dest
-            WHERE f.id_equipe = :id_equipe
+            WHERE f.id_equipe = ?
          ) t
          WHERE t.id_ot <> t.prev_id_ot
            AND t.dept_exp_courant IS NOT NULL AND t.prev_dept_dest IS NOT NULL
@@ -593,17 +532,69 @@ function compterRechargementsHorsZone(PDO $pdo, int $id_equipe): int {
                WHERE dl.code_dept = t.prev_dept_dest AND dl.code_dept_limitrophe = t.dept_exp_courant
            )"
     );
-    $stmt->execute([':id_equipe' => $id_equipe]);
+    $stmt->execute([$id_equipe]);
     return (int) $stmt->fetchColumn();
+}
+
+/**
+ * Compte les OT livrés dont les kilomètres ne respectent pas
+ * la tolérance de +/- 10 %, pour l'équipe qui les a exécutés.
+ */
+function compterOtKilometresNonConformes(PDO $pdo, int $id_equipe): int
+{
+    $sql = "
+        SELECT ot.id_ot
+        FROM zl_ordres_transport ot
+        WHERE ot.id_equipe = ?
+          AND NOT EXISTS (
+              SELECT 1
+              FROM zl_affretements a
+              WHERE a.id_ot = ot.id_ot
+                AND a.statut = 'acceptee'
+          )
+          AND ot.km_reference IS NOT NULL
+          AND ot.km_reference > 0
+          AND " . sqlOtLivre('ot') . "
+
+        UNION
+
+        SELECT ot.id_ot
+        FROM zl_affretements a
+        JOIN zl_ordres_transport ot
+            ON ot.id_ot = a.id_ot
+        WHERE a.id_equipe_affrete = ?
+          AND a.statut = 'acceptee'
+          AND ot.km_reference IS NOT NULL
+          AND ot.km_reference > 0
+          AND " . sqlOtLivre('ot');
+
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute([$id_equipe, $id_equipe]);
+
+    $ots = $stmt->fetchAll(PDO::FETCH_COLUMN);
+
+    $nb_non_conformes = 0;
+
+    foreach ($ots as $id_ot) {
+        if (!verifierKilometresOt($pdo, (int) $id_ot)) {
+            $nb_non_conformes++;
+        }
+    }
+
+    return $nb_non_conformes;
 }
 
 /**
  * Agrège tout ce qui précède en un score final pour une équipe, sur
  * POINTS_MAX (1000) points.
  *
- *   Score calculé = max(0, 1/3 × points_affrètement + 2/3 × points_exploitation
- *                          − pénalités conduite/repos − pénalités rechargement)
+ * Score calculé = max(0, 1/3 × points_affrètement + 2/3 × points_exploitation
+ * − pénalités conduite/repos
+ * − pénalités rechargement
+ * − pénalités kilomètres OT
+ * 
  *   Score final   = Score calculé × coefficient de traitement
+ * 
  *
  * 🆕 Le plancher à 0 est appliqué AVANT le coefficient : sinon un score
  * négatif multiplié par un coefficient < 1 deviendrait moins négatif, et
@@ -623,10 +614,12 @@ function calculerClassementEquipe(PDO $pdo, int $id_equipe): array {
 
     $nb_infractions = compterInfractionsConduiteRepos($pdo, $id_equipe);
     $nb_rechargements_hors_zone = compterRechargementsHorsZone($pdo, $id_equipe);
+    $nb_ot_kilometres_non_conformes = compterOtKilometresNonConformes($pdo, $id_equipe);
 
     $total_penalites =
         ($nb_infractions * (float) $malus['malus_infraction_conduite_repos']) +
-        ($nb_rechargements_hors_zone * (float) $malus['malus_rechargement_hors_zone']);
+        ($nb_rechargements_hors_zone * (float) $malus['malus_rechargement_hors_zone']) +
+        ($nb_ot_kilometres_non_conformes * MALUS_KILOMETRES_OT);
 
     $score_brut = (1 / 3 * $affretement['points']) + (2 / 3 * $exploitation['points']) - $total_penalites;
     $score_calcule = max(0, $score_brut);
@@ -643,6 +636,7 @@ function calculerClassementEquipe(PDO $pdo, int $id_equipe): array {
         'total_penalites'            => round($total_penalites, 2),
         'score_calcule'              => round($score_calcule, 2),
         'note'                       => round($note, 2),
+        'nb_ot_kilometres_non_conformes' => $nb_ot_kilometres_non_conformes,
     ];
 }
 
@@ -657,10 +651,10 @@ function affretementActifPourOt(PDO $pdo, int $id_ot): ?array {
          FROM zl_affretements a
          JOIN equipes e1 ON a.id_equipe_affreteur = e1.id_equipe
          JOIN equipes e2 ON a.id_equipe_affrete = e2.id_equipe
-         WHERE a.id_ot = :id_ot AND a.statut IN ('en_attente', 'acceptee')
+         WHERE a.id_ot = ? AND a.statut IN ('en_attente', 'acceptee')
          ORDER BY a.id_affretement DESC LIMIT 1"
     );
-    $stmt->execute([':id_ot' => $id_ot]);
+    $stmt->execute([$id_ot]);
     $res = $stmt->fetch();
     return $res ?: null;
 }
@@ -678,16 +672,16 @@ function dernierAffretementPourOt(PDO $pdo, int $id_ot): ?array {
          FROM zl_affretements a
          JOIN equipes e1 ON a.id_equipe_affreteur = e1.id_equipe
          JOIN equipes e2 ON a.id_equipe_affrete = e2.id_equipe
-         WHERE a.id_ot = :id_ot
+         WHERE a.id_ot = ?
          ORDER BY a.id_affretement DESC LIMIT 1"
     );
-    $stmt->execute([':id_ot' => $id_ot]);
+    $stmt->execute([$id_ot]);
     $res = $stmt->fetch();
     return $res ?: null;
 }
 
 // -----------------------------------------------------------------------
-// 7.  AUTOMATIQUE ET JOURS DU CHALLENGE
+// 7. REPOS JOURNALIER AUTOMATIQUE ET JOURS DU CHALLENGE
 // -----------------------------------------------------------------------
 
 /**
@@ -695,7 +689,7 @@ function dernierAffretementPourOt(PDO $pdo, int $id_ot): ?array {
  * de fin lues dans zl_config_parametres. Si la date de fin n'est pas
  * renseignée (champ optionnel), plage de repli de 14 jours. Garde-fou :
  * 120 jours maximum. Utilisée par la liste déroulante du planning ET par
- * le calcul des s (pas de repos pour le dernier jour).
+ * le calcul des repos journaliers (pas de repos pour le dernier jour).
  */
 function getJoursChallenge(PDO $pdo): array {
     $config = $pdo->query('SELECT date_debut_challenge_zl, date_fin_challenge_zl FROM zl_config_parametres WHERE id_config = 1 LIMIT 1')->fetch();
@@ -719,7 +713,7 @@ function getJoursChallenge(PDO $pdo): array {
 }
 
 /**
- * 🆕 Message d'erreur pour un  calculé inférieur au
+ * 🆕 Message d'erreur pour un repos journalier calculé inférieur au
  * minimum. $v vient de recalculerFeuille() (actions.php) :
  * date_repos (jour D), lendemain, fin (heure de fin du jour D, en heures
  * décimales, peut dépasser 24), prise_service (heure de prise de service
@@ -731,7 +725,7 @@ function messageViolationRepos(array $v): string {
 
     $ps_min = $v['fin'] + $v['repos_min'] - 24; // heure de prise de service minimale le lendemain
 
-    $msg = " insuffisant entre le " . $fmt_jour($v['date_repos']) . " (fin de journée à " . $fmt_heure($v['fin'])
+    $msg = "Repos journalier insuffisant entre le " . $fmt_jour($v['date_repos']) . " (fin de journée à " . $fmt_heure($v['fin'])
          . ") et le " . $fmt_jour($v['lendemain']) . " (prise de service à " . $fmt_heure($v['prise_service'])
          . ") : " . formaterHeureDecimales(max(0, $v['repos'])) . " au lieu de " . formaterHeureDecimales($v['repos_min']) . " minimum. ";
 
