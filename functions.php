@@ -234,6 +234,42 @@ function kmParcourusPourOt(PDO $pdo, int $id_ot): float {
     return (float) $stmt->fetchColumn();
 }
 
+/*
+* Cette fonction renvoie le nombre de journées non conformes.
+*/
+function verifierVehiculeUtilise(PDO $pdo, int $id_equipe): int
+{
+    $stmt = $pdo->prepare("
+        SELECT
+            DATE(l.date_activite) AS jour,
+            l.id_feuille,
+            SUM(l.type_activite = 'Prise de service') AS prises,
+            SUM(l.type_activite = 'Fin de service') AS fins,
+            SUM(l.type_activite = 'Repos journalier') AS repos
+        FROM zl_lignes_activite l
+        JOIN zl_feuilles_otea f
+            ON l.id_feuille = f.id_feuille
+        WHERE f.id_equipe = ?
+        GROUP BY l.id_feuille, DATE(l.date_activite)
+    ");
+
+    $stmt->execute([$id_equipe]);
+
+    $nb_journees_non_conformes = 0;
+
+    while ($journee = $stmt->fetch(PDO::FETCH_ASSOC)) {
+        if (
+            (int) $journee['prises'] !== 1 ||
+            (int) $journee['fins'] !== 1 ||
+            (int) $journee['repos'] !== 1
+        ) {
+            $nb_journees_non_conformes++;
+        }
+    }
+
+    return $nb_journees_non_conformes;
+}
+
 /**
  * 🆕 Coût de revient réel d'un OT : pour chaque ligne de type "Conduite"
  * de cet OT, on applique le coût au km de l'ÉNERGIE du véhicule utilisé
