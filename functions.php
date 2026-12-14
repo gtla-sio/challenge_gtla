@@ -234,34 +234,59 @@ function kmParcourusPourOt(PDO $pdo, int $id_ot): float {
     return (float) $stmt->fetchColumn();
 }
 
-/*
-* Cette fonction renvoie le nombre de journées non conformes.
-*/
+/**
+ * Vérifie l'utilisation des véhicules pour chaque journée.
+ *
+ * Conditions :
+ * - exactement 1 prise de service ;
+ * - exactement 1 fin de service ;
+ * - exactement 1 repos journalier ;
+ * - au moins 1 chargement OU 1 déchargement ;
+ * - aucune limite sur le nombre de conduites.
+ *
+ * Retourne le nombre de journées non conformes.
+ */
 function verifierVehiculeUtilise(PDO $pdo, int $id_equipe): int
 {
     $stmt = $pdo->prepare("
         SELECT
             DATE(l.date_activite) AS jour,
             l.id_feuille,
-            SUM(l.type_activite = 'Prise de service') AS prises,
-            SUM(l.type_activite = 'Fin de service') AS fins,
-            SUM(l.type_activite = 'Repos journalier') AS repos
+            SUM(l.type_activite = :prise) AS prises,
+            SUM(l.type_activite = :fin) AS fins,
+            SUM(l.type_activite = :repos) AS repos,
+            SUM(l.type_activite = :conduite) AS conduites,
+            SUM(l.type_activite = :chargement) AS chargements,
+            SUM(l.type_activite = :dechargement) AS dechargements
         FROM zl_lignes_activite l
         JOIN zl_feuilles_otea f
             ON l.id_feuille = f.id_feuille
-        WHERE f.id_equipe = ?
+        WHERE f.id_equipe = :id_equipe
         GROUP BY l.id_feuille, DATE(l.date_activite)
     ");
 
-    $stmt->execute([$id_equipe]);
+    $stmt->execute([
+        ':prise' => ACTIVITE_PRISE_DE_SERVICE,
+        ':fin' => ACTIVITE_FIN_DE_SERVICE,
+        ':repos' => ACTIVITE_REPOS_JOURNALIER,
+        ':conduite' => ACTIVITE_CONDUITE,
+        ':chargement' => ACTIVITE_CHARGEMENT,
+        ':dechargement' => ACTIVITE_DECHARGEMENT,
+        ':id_equipe' => $id_equipe
+    ]);
 
     $nb_journees_non_conformes = 0;
 
     while ($journee = $stmt->fetch(PDO::FETCH_ASSOC)) {
+
         if (
             (int) $journee['prises'] !== 1 ||
             (int) $journee['fins'] !== 1 ||
-            (int) $journee['repos'] !== 1
+            (int) $journee['repos'] !== 1 ||
+            (
+                (int) $journee['chargements'] === 0 &&
+                (int) $journee['dechargements'] === 0
+            )
         ) {
             $nb_journees_non_conformes++;
         }
@@ -735,42 +760,53 @@ function compterRechargementsHorsZone(PDO $pdo, int $id_equipe): int {
  * le coefficient atténuerait les pénalités au lieu de les aggraver.
  * (Remplace l'ancien malus fixe par OT non traité.)
  */
-function calculerClassementEquipe(PDO $pdo, int $id_equipe): array {
-    $stmtMalus = $pdo->query(
-        'SELECT malus_infraction_conduite_repos, malus_rechargement_hors_zone
-         FROM zl_config_parametres WHERE id_config = 1'
-    );
-    $malus = $stmtMalus->fetch();
+function calculerClassementEquipe(PDO $pdo, int $id_equipe): array
+{
+    // Récupération des malus configurés
+    $stmt = $pdo->prepare("
+        SELECT
+            malus_infraction_conduite_repos,
+            malus_rechargement_hors_zone,
+            malus_vehicule_non_utilise
+        FROM zl_configuration
+        LIMIT 1
+    ");
+    $stmt->execute();
 
-    $affretement = calculerScoreAffretement($pdo, $id_equipe);
-    $exploitation = calculerScoreExploitation($pdo, $id_equipe);
-    $traitement = calculerCoefficientTraitement($pdo, $id_equipe);
+    $malus = $stmt->fetch(PDO::FETCH_ASSOC);
 
+    if (!$malus) {
+        throw new RuntimeException("Configuration des malus introuvable.");
+    }
+
+    // Calcul des différentes pénalités
     $nb_infractions = compterInfractionsConduiteRepos($pdo, $id_equipe);
-    $nb_rechargements_hors_zone = compterRechargementsHorsZone($pdo, $id_equipe);
 
+    $nb_rechargements_hors_zone = compterRechargementsHorsZone(
+        $pdo,
+        $id_equipe
+    );
+
+    $nb_journees_non_conformes = verifierVehiculeUtilise(
+        $pdo,
+        $id_equipe
+    );
+
+    // Calcul du total des pénalités
     $total_penalites =
         ($nb_infractions * (float) $malus['malus_infraction_conduite_repos']) +
-        ($nb_rechargements_hors_zone * (float) $malus['malus_rechargement_hors_zone']);
+        ($nb_rechargements_hors_zone * (float) $malus['malus_rechargement_hors_zone']) +
+        ($nb_journees_non_conformes * (float) $malus['malus_vehicule_non_utilise']);
 
-    $score_brut = (1 / 3 * $affretement['points']) + (2 / 3 * $exploitation['points']) - $total_penalites;
-    $score_calcule = max(0, $score_brut);
-    $note = $score_calcule * $traitement['coefficient'];
-
+    // Retour des résultats
     return [
-        'affretement'  => $affretement,
-        'exploitation' => $exploitation,
-        'nb_ot_a_traiter'            => $traitement['nb_a_traiter'],
-        'nb_ot_traites'              => $traitement['nb_traites'],
-        'coefficient'                => round($traitement['coefficient'], 4),
-        'nb_infractions'             => $nb_infractions,
+        'id_equipe' => $id_equipe,
+        'nb_infractions' => $nb_infractions,
         'nb_rechargements_hors_zone' => $nb_rechargements_hors_zone,
-        'total_penalites'            => round($total_penalites, 2),
-        'score_calcule'              => round($score_calcule, 2),
-        'note'                       => round($note, 2),
+        'nb_journees_non_conformes' => $nb_journees_non_conformes,
+        'total_penalites' => $total_penalites
     ];
 }
-
 /**
  * Renvoie l'affrètement "actif" (en_attente ou acceptée) pour un OT,
  * ou null s'il n'y en a pas / plus (refusé). Un OT ne peut avoir qu'un
